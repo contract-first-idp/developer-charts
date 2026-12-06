@@ -1,5 +1,22 @@
 {{- if and .Values.build.enabled (eq .Values.environment .Values.build.environment) }}
 {{- $recipe := include "component.buildRecipe" . | fromYaml }}
+{{- $isolated := .Values.build.isolated }}
+{{- if and $isolated (not (has .Values.build.profile (list "quarkus-jvm" "spring-boot"))) }}
+{{- fail "isolated publication requires a supported executable JAR build profile" }}
+{{- end }}
+{{- if and $isolated .Values.build.webhook.enabled (not .Values.build.webhook.signatureVerification.enabled) }}
+{{- fail "isolated webhook builds require signature verification" }}
+{{- end }}
+{{- if and $isolated (ne .Values.build.deploymentUpdate.strategy "gitops") }}
+{{- fail "isolated development builds require GitOps image selection" }}
+{{- end }}
+{{- $gitops := .Values.build.gitopsPromotion | default dict }}
+{{- if get $gitops "enabled" }}
+{{- if not $isolated }}{{ fail "development GitOps publication requires isolated builds" }}{{ end }}
+{{- if not (and (hasPrefix "https://" (get $gitops "repository")) (hasPrefix "https://" .Values.build.repository)) }}
+{{- fail "development GitOps publication requires trusted HTTPS repositories" }}
+{{- end }}
+{{- end }}
 apiVersion: tekton.dev/v1
 kind: Pipeline
 metadata:
@@ -21,6 +38,38 @@ spec:
     - {name: maven-settings}
   tasks:
     - name: clone
+{{- if $isolated }}
+      params:
+        - {name: repository, value: $(params.git-url)}
+        - {name: revision, value: $(params.git-revision)}
+      taskSpec:
+        params:
+          - {name: repository}
+          - {name: revision}
+        workspaces: [{name: output}]
+        results:
+          - {name: COMMIT, description: Checked out Git commit}
+        steps:
+          - name: clone
+            image: registry.redhat.io/openshift-pipelines/pipelines-git-init-rhel9@sha256:dca8662e90f308055c660639aa4aea37e76d0c34c7830f2effcb843f1a7b7bcd
+            workingDir: $(workspaces.output.path)
+            env:
+              - {name: SOURCE_REPOSITORY, value: $(params.repository)}
+              - {name: SOURCE_REVISION, value: $(params.revision)}
+              - {name: GIT_TERMINAL_PROMPT, value: "0"}
+            securityContext:
+              runAsNonRoot: true
+              allowPrivilegeEscalation: false
+              capabilities: {drop: [ALL]}
+            script: |
+              #!/bin/sh
+              set -eu
+              git init --quiet source
+              git -C source remote add origin "$SOURCE_REPOSITORY"
+              git -C source fetch --depth=1 --no-tags origin "$SOURCE_REVISION"
+              git -C source checkout --quiet --detach FETCH_HEAD
+              printf '%s' "$(git -C source rev-parse HEAD)" > "$(results.COMMIT.path)"
+{{- else }}
       taskRef:
         resolver: cluster
         params:
@@ -32,11 +81,42 @@ spec:
         - {name: REVISION, value: $(params.git-revision)}
         - {name: DELETE_EXISTING, value: "true"}
         - {name: SUBDIRECTORY, value: source}
+{{- end }}
       workspaces: [{name: output, workspace: source}]
     - name: package
       runAfter: [clone]
       when:
         - {input: $(params.release-version), operator: in, values: [""]}
+{{- if $isolated }}
+      taskSpec:
+        workspaces: [{name: source}]
+        steps:
+          - name: maven
+            image: {{ $recipe.builderImage }}
+            workingDir: $(workspaces.source.path)
+            env:
+              - name: BUILD_SERVICE_ACCOUNT
+                valueFrom:
+                  fieldRef: {fieldPath: spec.serviceAccountName}
+            securityContext:
+              runAsNonRoot: true
+              allowPrivilegeEscalation: false
+              capabilities: {drop: [ALL]}
+            computeResources:
+              requests: {cpu: "1", memory: 2Gi}
+              limits: {cpu: "2", memory: 3Gi}
+            script: |
+              #!/bin/sh
+              set -eu
+              test "$BUILD_SERVICE_ACCOUNT" = cf-idp-source-build
+              test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
+{{- if eq .Values.build.profile "quarkus-jvm" }}
+              exec mvn -B clean verify -Dquarkus.package.jar.type=uber-jar
+{{- else }}
+              exec mvn -B clean verify
+{{- end }}
+      workspaces: [{name: source, workspace: source, subPath: source}]
+{{- else }}
       taskRef:
         resolver: cluster
         params:
@@ -61,8 +141,74 @@ spec:
 {{- if eq $recipe.executor "maven" }}
         - {name: maven_settings, workspace: maven-settings}
 {{- end }}
-    - name: build-and-push
+{{- end }}
+{{- if $isolated }}
+    - name: prepare-image-context
       runAfter: [package]
+      when:
+        - {input: $(params.release-version), operator: in, values: [""]}
+      taskSpec:
+        workspaces: [{name: source}]
+        steps:
+          - name: stage
+            image: registry.access.redhat.com/ubi9/python-312@sha256:5a0471c98fc10017d011c16b7615cd1d7f157d796f89eb4900ca0dc6c87384cf
+            securityContext:
+              runAsNonRoot: true
+              allowPrivilegeEscalation: false
+              capabilities: {drop: [ALL]}
+            env:
+              - {name: SOURCE_WORKSPACE, value: $(workspaces.source.path)}
+              - {name: ARTIFACT_SUFFIX, value: {{ ternary "-runner.jar" ".jar" (eq .Values.build.profile "quarkus-jvm") | quote }}}
+            script: |
+              #!/usr/bin/env python3
+              import os
+              import shutil
+              import stat
+              from pathlib import Path
+
+              workspace = Path(os.environ["SOURCE_WORKSPACE"])
+              target = workspace / "source" / "target"
+              if (workspace / "source").is_symlink():
+                  raise SystemExit("Source workspace cannot be a symlink")
+              directory = os.open(target, os.O_DIRECTORY | os.O_NOFOLLOW)
+              try:
+                  candidates = sorted(name for name in os.listdir(directory) if name.endswith(os.environ["ARTIFACT_SUFFIX"]))
+                  if len(candidates) != 1:
+                      raise SystemExit("Expected exactly one runnable JAR")
+                  fd = os.open(candidates[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                  with os.fdopen(fd, "rb") as artifact:
+                      metadata = os.fstat(artifact.fileno())
+                      if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or not 0 < metadata.st_size <= 250 * 1024 * 1024:
+                          raise SystemExit("Expected a regular runner JAR no larger than 250 MiB")
+                      context = workspace / "image-context"
+                      context.mkdir(mode=0o755)
+                      with (context / "app.jar").open("xb") as output:
+                          shutil.copyfileobj(artifact, output)
+                      (context / "Dockerfile").write_text(
+                          "FROM dir:/workspace/source/runtime\n"
+                          "COPY app.jar /deployments/app.jar\n"
+                          "ENTRYPOINT [\"java\", \"-jar\", \"/deployments/app.jar\"]\n",
+                          encoding="utf-8",
+                      )
+              finally:
+                  os.close(directory)
+          - name: verify-runtime
+            image: registry.redhat.io/rhel9/skopeo@sha256:a106a5e93102e859d5420561af11c3f21930872d2d1cc66a13bd5fe1a799759b
+            securityContext:
+              runAsNonRoot: true
+              allowPrivilegeEscalation: false
+              capabilities: {drop: [ALL]}
+            env:
+              - {name: SOURCE_WORKSPACE, value: $(workspaces.source.path)}
+            script: |
+{{ .Files.Get "files/stage-signed-runtime.sh" | trimSuffix "\n" | indent 14 }}
+      workspaces: [{name: source, workspace: source}]
+{{- end }}
+    - name: build-and-push
+{{- if $isolated }}
+      retries: 1
+{{- end }}
+      runAfter: [{{ ternary "prepare-image-context" "package" $isolated }}]
       when:
         - {input: $(params.release-version), operator: in, values: [""]}
       taskRef:
@@ -72,9 +218,46 @@ spec:
           - {name: name, value: buildah}
           - {name: namespace, value: openshift-pipelines}
       params:
+{{- if get $gitops "enabled" }}
+        - {name: IMAGE, value: $(params.image-repository):run-$(context.pipelineRun.uid)}
+{{- else }}
         - {name: IMAGE, value: $(params.image-repository):git-$(tasks.clone.results.COMMIT)}
-        - {name: DOCKERFILE, value: {{ $recipe.dockerfilePath | quote }}}
-      workspaces: [{name: source, workspace: source, subPath: source}]
+{{- end }}
+        - {name: DOCKERFILE, value: {{ ternary "./Dockerfile" $recipe.dockerfilePath $isolated | quote }}}
+      workspaces: [{name: source, workspace: source, subPath: {{ ternary "image-context" "source" $isolated }}}]
+{{- if get $gitops "enabled" }}
+    - name: select-development-image
+      runAfter: [build-and-push]
+      retries: 2
+      when:
+        - {input: $(params.release-version), operator: in, values: [""]}
+      taskSpec:
+        volumes:
+          - name: promotion-auth
+            secret: {secretName: {{ required "development GitOps Secret is required" (get $gitops "secretName") | quote }}}
+        steps:
+          - name: publish-release-values
+            image: registry.redhat.io/openshift-pipelines/pipelines-git-init-rhel9@sha256:dca8662e90f308055c660639aa4aea37e76d0c34c7830f2effcb843f1a7b7bcd
+            securityContext:
+              runAsNonRoot: true
+              allowPrivilegeEscalation: false
+              capabilities: {drop: [ALL]}
+            volumeMounts:
+              - {name: promotion-auth, mountPath: /var/run/cf-idp/promotion, readOnly: true}
+            env:
+              - {name: PROMOTION_AUTH_DIRECTORY, value: /var/run/cf-idp/promotion}
+              - {name: COMPONENT, value: {{ .Values.componentName | quote }}}
+              - {name: BUILD_ENVIRONMENT, value: {{ .Values.build.environment | quote }}}
+              - {name: SOURCE_REPOSITORY, value: {{ .Values.build.repository | quote }}}
+              - {name: SOURCE_BRANCH, value: {{ .Values.build.revision | quote }}}
+              - {name: DESIRED_REPOSITORY, value: {{ (get $gitops "repository") | quote }}}
+              - {name: DESIRED_BRANCH, value: {{ (get $gitops "branch") | quote }}}
+              - {name: BUILT_DIGEST, value: $(tasks.build-and-push.results.IMAGE_DIGEST)}
+              - {name: BUILT_REVISION, value: $(tasks.clone.results.COMMIT)}
+            script: |
+{{ .Files.Get "files/promote-development.sh" | trimSuffix "\n" | indent 14 }}
+{{- end }}
+{{- if not $isolated }}
     - name: publish-latest
       runAfter: [build-and-push]
       when:
@@ -115,8 +298,33 @@ spec:
             oc rollout restart deployment/{{ .Values.componentName }} -n {{ .Values.namespace }}
             oc rollout status deployment/{{ .Values.componentName }} -n {{ .Values.namespace }} --timeout=2m
 {{- end }}
-    - name: assert-release-version
+{{- end }}
+{{- if get $gitops "enabled" }}
+    - name: resolve-selected-release
       runAfter: [clone]
+      when:
+        - {input: $(params.release-version), operator: notin, values: [""]}
+      taskSpec:
+        results: [{name: digest, description: Selected digest for the tagged commit}]
+        steps:
+          - name: read-release-values
+            image: registry.redhat.io/openshift-pipelines/pipelines-git-init-rhel9@sha256:dca8662e90f308055c660639aa4aea37e76d0c34c7830f2effcb843f1a7b7bcd
+            securityContext:
+              runAsNonRoot: true
+              allowPrivilegeEscalation: false
+              capabilities: {drop: [ALL]}
+            env:
+              - {name: COMPONENT, value: {{ .Values.componentName | quote }}}
+              - {name: BUILD_ENVIRONMENT, value: {{ .Values.build.environment | quote }}}
+              - {name: DESIRED_REPOSITORY, value: {{ (get $gitops "repository") | quote }}}
+              - {name: DESIRED_BRANCH, value: {{ (get $gitops "branch") | quote }}}
+              - {name: TAGGED_REVISION, value: $(tasks.clone.results.COMMIT)}
+              - {name: DIGEST_RESULT, value: $(results.digest.path)}
+            script: |
+{{ .Files.Get "files/selected-release-digest.sh" | trimSuffix "\n" | indent 14 }}
+{{- end }}
+    - name: assert-release-version
+      runAfter: [{{ ternary "resolve-selected-release" "clone" (get $gitops "enabled" | default false) }}]
       when:
         - {input: $(params.release-version), operator: notin, values: [""]}
       taskRef:
@@ -127,7 +335,11 @@ spec:
           - {name: namespace, value: tekton-tasks}
       params:
         - name: source-image
+{{- if get $gitops "enabled" }}
+          value: docker://$(params.image-repository)@$(tasks.resolve-selected-release.results.digest)
+{{- else }}
           value: docker://$(params.image-repository):git-$(tasks.clone.results.COMMIT)
+{{- end }}
         - name: destination-image
           value: docker://$(params.image-repository):$(params.release-version)
     - name: materialize-release

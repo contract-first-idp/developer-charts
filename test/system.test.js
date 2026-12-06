@@ -130,6 +130,33 @@ test('first active environment does not provision resources into a future namesp
     (item.kind === 'Namespace' && item.metadata.name === 'orders-preprod')), false);
 });
 
+test('qualified Systems inherit a Domain GitOps writer only in their build environment', () => {
+  for (const name of ['sandbox', 'stage']) {
+    const values = environmentValues(name);
+    values.build.nativeSignedDelivery = true;
+    values.build.developmentGitOpsSecretName = 'retail-gitops-publisher';
+    values.scm = {host: 'gitea.example.test', organization: 'retail', releaseEvent: 'create'};
+    const resources = render('charts/system/environment', values);
+    const writer = resources.find(item => item.kind === 'ExternalSecret' &&
+      item.metadata.name === 'retail-gitops-publisher');
+    const signer = resources.find(item => item.kind === 'ExternalSecret' &&
+      item.metadata.name === 'scm-webhook-signature');
+    if (name === 'sandbox') {
+      assert.equal(signer.metadata.namespace, 'orders-build');
+      assert.equal(signer.spec.secretStoreRef.name, 'retail-publishers');
+      assert.deepEqual(signer.spec.dataFrom, [{extract: {key: 'retail-scm-webhook'}}]);
+      assert.equal(writer.metadata.namespace, 'orders-build');
+      assert.equal(writer.spec.secretStoreRef.name, 'retail-publishers');
+      assert.deepEqual(writer.spec.dataFrom, [{extract: {key: 'retail-gitops-publisher'}}]);
+      const account = resource(resources, 'ServiceAccount', 'cf-idp-source-build');
+      assert.equal(account.secrets, undefined);
+    } else {
+      assert.equal(writer, undefined);
+      assert.equal(signer, undefined);
+    }
+  }
+});
+
 test('activated target owns its incoming promotion credential bridge and local pipeline auth', () => {
   const stageResources = render('charts/system/environment', environmentValues('stage'));
   resource(stageResources, 'Namespace', 'orders-preprod');
@@ -249,4 +276,38 @@ test('each activated target reads only from its immediately preceding environmen
     {name: 'image-promoter-source-stage'},
     {name: 'destination-registry-auth'},
   ]);
+});
+
+test('System passes explicit optional Microcks settings to API discovery', () => {
+  for (const enabled of [undefined, false, true]) {
+    const values = environmentValues('sandbox');
+    if (enabled !== undefined) values.microcks.enabled = enabled;
+    const api = appSet(render('charts/system/environment', values), '-api-builds');
+    assert.equal(api.spec.template.spec.sources[0].helm.valuesObject.microcks.enabled, enabled);
+  }
+});
+
+test('secured Domain discovery separates trusted delivery charts from implementation inputs', () => {
+  const values = environmentValues('sandbox');
+  values.build.nativeSignedDelivery = true;
+  values.build.nativeDeliveryPromotionEnvironments = ['stage'];
+  values.scm = {host: 'tenant-gitea.example', organization: 'retail-team'};
+  const resources = render('charts/system/environment', values);
+  for (const suffix of ['-api-builds', '-components']) {
+    const application = appSet(resources, suffix);
+    assert.equal(application.spec.templatePatch, undefined);
+    const source = application.spec.template.spec.sources[0];
+    assert.equal(source.repoURL, values.delivery.charts.repository);
+  }
+  const infrastructure = appSet(resources, '-resources');
+  assert.match(infrastructure.spec.templatePatch, /regexMatch "\^charts\/resource\//);
+  assert.doesNotMatch(infrastructure.spec.templatePatch, /dig "implementation" "source"/);
+  const project = resource(resources, 'AppProject', values.delivery.project);
+  assert.deepEqual(project.spec.destinations.map(item => item.namespace), [
+    'orders-build', 'orders-preprod',
+  ]);
+  assert.equal(project.spec.namespaceResourceWhitelist.some(item =>
+    item.kind === 'Role' || item.kind === 'RoleBinding'), false);
+  assert.equal(resource(resources, 'ServiceAccount', 'cf-idp-source-build')
+    .automountServiceAccountToken, false);
 });

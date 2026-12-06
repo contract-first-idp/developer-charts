@@ -11,6 +11,9 @@ spec:
   workspaces: [{name: source}]
   tasks:
     - name: clone
+{{- if .Values.isolated }}
+{{ include "api.isolatedClone" (dict "repo" "$(params.git-url)" "revision" "$(params.git-revision)" "directory" "source") | indent 6 }}
+{{- else }}
       taskRef:
         resolver: cluster
         params:
@@ -22,9 +25,13 @@ spec:
         - {name: REVISION, value: $(params.git-revision)}
         - {name: DELETE_EXISTING, value: "true"}
         - {name: SUBDIRECTORY, value: source}
+{{- end }}
       workspaces: [{name: output, workspace: source}]
     - name: clone-spectral-rules
       runAfter: [clone]
+{{- if .Values.isolated }}
+{{ include "api.isolatedClone" (dict "repo" .Values.spectralRules.repositoryUrl "revision" .Values.spectralRules.revision "directory" "spectral-rules") | indent 6 }}
+{{- else }}
       taskRef:
         resolver: cluster
         params:
@@ -36,6 +43,7 @@ spec:
         - {name: REVISION, value: {{ .Values.spectralRules.revision | quote }}}
         - {name: DELETE_EXISTING, value: "true"}
         - {name: SUBDIRECTORY, value: spectral-rules}
+{{- end }}
       workspaces: [{name: output, workspace: source}]
     - name: spectral
       runAfter: [clone-spectral-rules]
@@ -43,7 +51,7 @@ spec:
         resolver: cluster
         params:
           - {name: kind, value: task}
-          - {name: name, value: spectral-quality-gate}
+          - {name: name, value: {{ .Values.spectralRules.taskName | default "spectral-quality-gate" | quote }}}
           - {name: namespace, value: tekton-tasks}
       workspaces: [{name: source, workspace: source}]
       params:
@@ -51,6 +59,9 @@ spec:
         - {name: RULES_PATH, value: spectral-rules/{{ .Values.spectralRules.path }}}
     - name: publish-git-version
       runAfter: [spectral]
+{{- if .Values.isolated }}
+{{ include "api.isolatedPublisher" (dict "root" . "version" "$(tasks.clone.results.COMMIT)") | indent 6 }}
+{{- else }}
       taskRef:
         resolver: cluster
         params:
@@ -66,8 +77,10 @@ spec:
             - -Dregistry.ifExists=FIND_OR_CREATE_VERSION
             - -B
         - {name: MAVEN_IMAGE, value: "registry.access.redhat.com/ubi9/openjdk-21:1.24"}
+{{- end }}
+{{- if .Values.microcks.enabled }}
     - name: microcks-import
-      runAfter: [spectral]
+      runAfter: [publish-git-version]
       taskRef:
         resolver: cluster
         params:
@@ -83,12 +96,16 @@ spec:
               --keycloakClientId="${MICROCKS_CLIENT_ID}" \
               --keycloakClientSecret="${MICROCKS_CLIENT_SECRET}" \
               --insecure-tls
+{{- end }}
     - name: publish-release-version
       runAfter: [publish-git-version]
       when:
         - input: $(params.release-version)
           operator: notin
           values: [""]
+{{- if .Values.isolated }}
+{{ include "api.isolatedPublisher" (dict "root" . "version" "$(params.release-version)") | indent 6 }}
+{{- else }}
       taskRef:
         resolver: cluster
         params:
@@ -104,3 +121,4 @@ spec:
             - -Dregistry.ifExists=CREATE_VERSION
             - -B
         - {name: MAVEN_IMAGE, value: "registry.access.redhat.com/ubi9/openjdk-21:1.24"}
+{{- end }}

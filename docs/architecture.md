@@ -158,6 +158,11 @@ spec:
 The build environment must be first. Source builds happen only there; image promotion moves to the
 immediately following environment.
 
+When native development delivery selects an image, the release values record the source commit and
+image digest together. The Deployment carries the selected commit in
+`contract-first-idp.github.io/source-revision` and the digest in its container image reference. Use
+these fields together with the rollout status when checking which code is ready for a Route test.
+
 `spec.platformTarget` reserves a target-selection seam, but environment-level multi-cluster
 placement is not implemented in this release. Every Domain environment uses the selected target.
 

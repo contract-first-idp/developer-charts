@@ -1,3 +1,4 @@
+isolated: false
 systemName: example
 groupId: io.github.cfidp.example
 apiName: example-api
@@ -8,12 +9,14 @@ schemaRegistry:
   apiUrl: https://apicurio.example.invalid/apis/registry/v3
   authServerUrl: https://keycloak.example.invalid/realms/platform
 microcks:
+  enabled: true
   url: https://microcks.example.invalid
 spectralRules:
   repositoryUrl: https://example.invalid/spectral-rules.git
   revision: v1.0.0
   path: ruleset.yaml
 webhook:
+  enabled: true
   signatureVerification:
     enabled: false
     secretName: ""

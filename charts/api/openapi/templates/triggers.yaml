@@ -1,3 +1,7 @@
+{{- if .Values.webhook.enabled }}
+{{- $signature := .Values.webhook.signatureVerification -}}
+{{- $repository := regexReplaceAll "^https?://" (.Values.repository | trimSuffix ".git") "" -}}
+
 apiVersion: triggers.tekton.dev/v1beta1
 kind: TriggerBinding
 metadata:
@@ -35,24 +39,7 @@ spec:
         taskRunTemplate:
           serviceAccountName: pipeline
         taskRunSpecs:
-          - pipelineTaskName: publish-git-version
-            podTemplate:
-              env:
-                - {name: APICURIO_AUTH_SERVER_URL, value: {{ .Values.schemaRegistry.authServerUrl | quote }}}
-                - {name: APICURIO_CLIENT_ID, valueFrom: {secretKeyRef: {name: apicurio-client, key: client-id}}}
-                - {name: APICURIO_CLIENT_SECRET, valueFrom: {secretKeyRef: {name: apicurio-client, key: client-secret}}}
-          - pipelineTaskName: publish-release-version
-            podTemplate:
-              env:
-                - {name: APICURIO_AUTH_SERVER_URL, value: {{ .Values.schemaRegistry.authServerUrl | quote }}}
-                - {name: APICURIO_CLIENT_ID, valueFrom: {secretKeyRef: {name: apicurio-client, key: client-id}}}
-                - {name: APICURIO_CLIENT_SECRET, valueFrom: {secretKeyRef: {name: apicurio-client, key: client-secret}}}
-          - pipelineTaskName: microcks-import
-            podTemplate:
-              env:
-                - {name: MICROCKS_URL, value: {{ .Values.microcks.url | quote }}}
-                - {name: MICROCKS_CLIENT_ID, valueFrom: {secretKeyRef: {name: microcks-client, key: client-id}}}
-                - {name: MICROCKS_CLIENT_SECRET, valueFrom: {secretKeyRef: {name: microcks-client, key: client-secret}}}
+{{ include "api.taskRunSpecs" . | indent 10 }}
         pipelineRef: {name: {{ .Values.apiName }}-api}
         params:
           - {name: git-url, value: {{ .Values.repository | quote }}}
@@ -75,9 +62,23 @@ spec:
   triggers:
     - name: main
       interceptors:
+{{- if $signature.enabled }}
+        - ref: {name: github, kind: ClusterInterceptor}
+          params:
+            - name: secretRef
+              value: {secretName: {{ required "signed webhook secretName is required" $signature.secretName | quote }}, secretKey: secret}
+            - {name: eventTypes, value: [push]}
+{{- end }}
         - ref: {name: cel}
           params:
-            - {name: filter, value: "body.ref == 'refs/heads/{{ .Values.revision }}'"}
+            - name: filter
+              value: >-
+{{- if $signature.enabled }}
+                body.repository.full_name == '{{ $repository | splitList "/" | rest | join "/" }}' &&
+                body.after.matches('^[0-9a-f]{40}$') &&
+                body.after != '0000000000000000000000000000000000000000' &&
+{{- end }}
+                body.ref == 'refs/heads/{{ .Values.revision }}'
             - name: overlays
               value:
                 - {key: revision, expression: "body.after"}
@@ -85,25 +86,45 @@ spec:
       template: {ref: {{ .Values.apiName }}-api}
     - name: release-tag
       interceptors:
+{{- if $signature.enabled }}
+        - ref: {name: github, kind: ClusterInterceptor}
+          params:
+            - name: secretRef
+              value: {secretName: {{ $signature.secretName | quote }}, secretKey: secret}
+            - {name: eventTypes, value: [{{ $signature.releaseEvent | default "push" | quote }}]}
+{{- end }}
         - ref: {name: cel}
           params:
             - name: filter
               value: >-
+{{- if $signature.enabled }}
+                body.repository.full_name == '{{ $repository | splitList "/" | rest | join "/" }}' &&
+                ((has(body.ref_type) && body.ref_type == 'tag' && has(body.sha) && body.sha.matches('^[0-9a-f]{40}$') &&
+                  body.ref.matches('^v[0-9]+(\\.[0-9]+){0,2}(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$')) ||
+                 (!has(body.ref_type) && has(body.after) && body.after.matches('^[0-9a-f]{40}$') &&
+{{- end }}
                 body.ref.matches('^refs/tags/v[0-9]+(\\.[0-9]+){0,2}(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$') &&
-                body.after != '0000000000000000000000000000000000000000'
+                body.after != '0000000000000000000000000000000000000000'{{ if $signature.enabled }})){{ end }}
             - name: overlays
               value:
+{{- if $signature.enabled }}
+                - {key: tag-revision, expression: "has(body.ref_type) ? body.sha : body.after"}
+                - {key: release-version, expression: "has(body.ref_type) ? body.ref : body.ref.split('/')[2]"}
+{{- else }}
                 - {key: tag-revision, expression: "body.ref"}
                 - {key: release-version, expression: "body.ref.split('/')[2]"}
+{{- end }}
       bindings: [{ref: {{ .Values.apiName }}-api-release}]
       template: {ref: {{ .Values.apiName }}-api}
+{{- $routeName := printf "el-%s-api" .Values.apiName }}
 ---
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:
-  name: el-{{ .Values.apiName }}-api
+  name: {{ $routeName }}
   annotations: {argocd.argoproj.io/sync-wave: "1"}
 spec:
   to: {kind: Service, name: el-{{ .Values.apiName }}-api}
   port: {targetPort: http-listener}
   tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}
+{{- end }}

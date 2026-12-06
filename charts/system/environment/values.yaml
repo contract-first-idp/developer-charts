@@ -39,6 +39,8 @@ spectralRules:
   revision: v1.0.0
   path: ruleset.yaml
 build:
+  nativeDeliveryPromotionEnvironments: []
+  nativeSignedDelivery: false
   environment: dev
   namespaceSuffix: -dev
   sourceRevision: main

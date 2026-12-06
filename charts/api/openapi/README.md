@@ -37,7 +37,7 @@ values never appear in Pipeline YAML.
 
 | Trigger | Git revision | Registry result |
 | --- | --- | --- |
-| Initial sync or main push | Exact commit | Idempotent SHA version through `FIND_OR_CREATE_VERSION` |
+| Initial sync or main push | Exact commit | Commit-SHA version. Isolated builds create the explicitly requested version and verify its bytes on retry. |
 | Human tag such as `v2`, `v2.1.3`, or `v2.1.3-rc.1` | Exact tag and peeled commit | SHA version followed by immutable human version through `CREATE_VERSION` |
 | Tag deletion or unsupported tag | None | Ignored |
 

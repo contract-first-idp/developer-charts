@@ -21,11 +21,17 @@ spec:
               revision: {{ .Values.systemRepository.revision }}
               files:
                 - path: resources/*/*/values.yaml
+{{- if .Values.build.nativeSignedDelivery }}
+  templatePatch: |
+    {{ "{{- if not (regexMatch \"^charts/resource/[a-z0-9-]+$\" .implementation.path) }}{{ fail \"resource implementation must use a trusted resource chart path\" }}{{ end }}" }}
+    {}
+{{- else }}
   templatePatch: |
     {{ "{{- with (dig \"implementation\" \"source\" nil .) }}" }}
     spec:
       sources: {{ "{{ list . | toJson }}" }}
     {{ "{{- end }}" }}
+{{- end }}
   template:
     metadata:
       name: '{{ .Values.systemName }}-{{ "{{ .profile }}" }}-{{ "{{ .resourceName }}" }}-{{ .Values.environment.name }}'

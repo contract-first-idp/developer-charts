@@ -5,6 +5,8 @@
 {{- $tenantDomainRepository := include "contract-first-idp.tenantRepository" (dict "host" $host "org" $org "repository" $domainRepo) }}
 {{- $domainProjectName := include "contract-first-idp.domainProjectName" (dict "domainName" .Values.metadata.name) }}
 {{- $systemProjectName := include "contract-first-idp.systemProjectName" (dict "domainName" .Values.metadata.name "systemName" "{{ .systemName }}") }}
+{{- $native := $.Values.spec.platform.build.nativeSignedDelivery | default false }}
+{{- $admittedSystems := $.Values.spec.platform.build.admittedSystemNamePattern | default "^[a-z][a-z0-9]*(-[a-z0-9]+)*$" }}
 {{- $definitions := .Values.spec.environments.definitions }}
 {{- $order := .Values.spec.environments.order }}
 {{- range $order }}
@@ -41,11 +43,18 @@ spec:
         revision: main
         files:
           - path: systems/*/environments/{{ $environment }}.yaml
+{{- if $native }}
+  templatePatch: |
+    {{ printf "{{- if not (regexMatch %q .systemName) }}{{ fail \"System name is outside the admitted scope\" }}{{ end }}" $admittedSystems }}
+    {{ "{{- if ne .systemName (index .path.segments 1) }}{{ fail \"System name must match the admission path\" }}{{ end }}" }}
+    {}
+{{- else }}
   templatePatch: |
     {{ "{{- with (dig \"implementation\" \"source\" nil .) }}" }}
     spec:
       sources: {{ "{{ list . | toJson }}" }}
     {{ "{{- end }}" }}
+{{- end }}
   template:
     metadata:
       name: '{{ "{{ .systemName }}" }}-{{ $environment }}-system'
@@ -63,11 +72,24 @@ spec:
             valuesObject:
               domainName: {{ $.Values.metadata.name | quote }}
               systemName: '{{ "{{ .systemName }}" }}'
+{{- if $native }}
+              groupId: '{{ $.Values.spec.groupId }}.{{ "{{ .systemName | replace \"-\" \"\" }}" }}'
+{{- else }}
               groupId: '{{ "{{ .groupId }}" }}'
+{{- end }}
               owner: group:default/domain-maintainers
               systemRepository:
+{{- if $native }}
+                url: 'https://{{ $host }}/{{ $org }}/{{ "{{ .systemName }}" }}-system.git'
+                revision: main
+              scm:
+                host: {{ $host | quote }}
+                organization: {{ $org | quote }}
+                releaseEvent: {{ $.Values.spec.platform.build.scmReleaseEvent | default "push" | quote }}
+{{- else }}
                 url: '{{ "{{ .repository.cloneUrl }}" }}'
                 revision: '{{ "{{ .repository.revision }}" }}'
+{{- end }}
               environment:
                 name: {{ $environment }}
                 namespaceSuffix: {{ $selected.namespaceSuffix | quote }}
@@ -98,6 +120,12 @@ spec:
                 environment: {{ $buildName }}
                 namespaceSuffix: {{ $build.namespaceSuffix | quote }}
                 sourceRevision: {{ $.Values.spec.platform.build.sourceRevision }}
+                nativeSignedDelivery: {{ $native }}
+{{- with $.Values.spec.platform.build.developmentGitOpsSecretName }}
+                developmentGitOpsSecretName: {{ . | quote }}
+{{- end }}
+                nativeDeliveryPromotionEnvironments:
+{{ toYaml ($.Values.spec.platform.build.nativeDeliveryPromotionEnvironments | default list) | indent 18 }}
                 sccClusterRoleName: {{ $.Values.spec.platform.build.sccClusterRoleName }}
                 deploymentUpdate:
                   strategy: {{ $.Values.spec.platform.build.deploymentUpdate.strategy }}

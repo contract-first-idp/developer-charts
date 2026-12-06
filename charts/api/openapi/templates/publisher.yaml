@@ -1,0 +1,10 @@
+{{- if .Values.isolated }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Values.apiName }}-api-publisher
+  annotations: {argocd.argoproj.io/sync-wave: "1"}
+data:
+  pom.xml: |
+{{ .Files.Get "files/publisher-pom.xml" | trimSuffix "\n" | indent 4 }}
+{{- end }}

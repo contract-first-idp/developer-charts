@@ -197,3 +197,117 @@ test('developer charts use shared Tasks instead of defining their own', () => {
     YAML.stringify(rendered.filter(resource => resource.kind === 'Task')));
   assert.equal(hasInlineTaskSpec(rendered), false);
 });
+
+test('signed component triggers use the same isolated task identities as bootstrap', () => {
+  const values = buildValues();
+  values.build.isolated = true;
+  values.build.repository = 'https://gitea.example/tenant/checkout.git';
+  values.build.deploymentUpdate.strategy = 'gitops';
+  values.build.webhook.signatureVerification = {
+    enabled: true, secretName: 'scm-webhook-signature', releaseEvent: 'create',
+  };
+  const resources = render('charts/component/container', values);
+  const trigger = resource(resources, 'TriggerTemplate', 'checkout').spec.resourcetemplates[0].spec;
+  const initial = resources.find(item => item.kind === 'ConfigMap' && item.data['pipelinerun.yaml']);
+  const bootstrap = YAML.parse(initial.data['pipelinerun.yaml']).spec;
+  assert.deepEqual(trigger.taskRunSpecs, bootstrap.taskRunSpecs);
+  const identities = Object.fromEntries(trigger.taskRunSpecs.map(task => [task.pipelineTaskName, task]));
+  for (const name of ['clone', 'package', 'prepare-image-context']) {
+    assert.equal(identities[name].serviceAccountName, 'cf-idp-source-build');
+    assert.equal(identities[name].podTemplate.automountServiceAccountToken, false);
+  }
+  const listener = resource(resources, 'EventListener', 'checkout');
+  for (const trigger of listener.spec.triggers) {
+    assert.equal(trigger.interceptors[0].ref.name, 'github');
+    assert.deepEqual(trigger.interceptors[0].params[0].value,
+      {secretName: 'scm-webhook-signature', secretKey: 'secret'});
+    assert.match(trigger.interceptors[1].params[0].value, /body.repository.full_name == 'tenant\/checkout'/);
+  }
+  assert.deepEqual(listener.spec.triggers[1].interceptors[0].params[1].value, ['create']);
+
+  const pipeline = resource(resources, 'Pipeline', 'checkout');
+  const tasks = Object.fromEntries(pipeline.spec.tasks.map(task => [task.name, task]));
+  assert.equal(tasks['publish-latest'], undefined);
+  assert.equal(tasks['promote-runtime'], undefined);
+  assert.equal(resources.some(item => item.kind === 'Deployment'), false);
+  values.image.digest = 'sha256:' + '1'.repeat(64);
+  const selected = resource(render('charts/component/container', values), 'Deployment', 'checkout');
+  assert.equal(selected.spec.template.spec.containers[0].image,
+    values.image.repository + '@' + values.image.digest);
+  const revisionAnnotation = 'contract-first-idp.github.io/source-revision';
+  assert.equal(selected.metadata.annotations[revisionAnnotation], undefined);
+  values.image.sourceRevision = 'a1'.repeat(20);
+  const withRevision = resource(render('charts/component/container', values), 'Deployment', 'checkout');
+  assert.equal(withRevision.metadata.annotations[revisionAnnotation], values.image.sourceRevision);
+  assert.deepEqual(withRevision.spec.template, selected.spec.template);
+  for (const unverifiedRevision of ['main', 1.23456789e+39]) {
+    values.image.sourceRevision = unverifiedRevision;
+    const unannotated = resource(render('charts/component/container', values), 'Deployment', 'checkout');
+    assert.equal(unannotated.metadata.annotations[revisionAnnotation], undefined);
+    assert.deepEqual(unannotated.spec.template, selected.spec.template);
+  }
+  assert.deepEqual(tasks['materialize-release'].runAfter, ['assert-release-version']);
+});
+
+test('isolated development trigger requires signature verification', () => {
+  const values = buildValues();
+  values.build.isolated = true;
+  values.build.deploymentUpdate.strategy = 'gitops';
+  assert.match(renderFailure('charts/component/container', values), /require signature verification/);
+});
+
+test('the signed isolated path stages Spring Boot as a bounded executable JAR', () => {
+  const values = buildValues('spring-boot');
+  values.build.isolated = true;
+  values.build.repository = 'https://gitea.example/tenant/inventory.git';
+  values.build.deploymentUpdate.strategy = 'gitops';
+  values.build.webhook.signatureVerification = {
+    enabled: true, secretName: 'scm-webhook-signature', releaseEvent: 'create',
+  };
+  const resources = render('charts/component/container', values);
+  const pipeline = resource(resources, 'Pipeline', 'checkout');
+  const stage = pipeline.spec.tasks.find(task => task.name === 'prepare-image-context');
+  const packaging = pipeline.spec.tasks.find(task => task.name === 'package');
+  const trigger = resource(resources, 'TriggerTemplate', 'checkout').spec.resourcetemplates[0].spec;
+  assert.match(packaging.taskSpec.steps[0].script, /exec mvn -B clean verify\n/);
+  assert.deepEqual(stage.taskSpec.steps[0].env.find(variable => variable.name === 'ARTIFACT_SUFFIX'),
+    {name: 'ARTIFACT_SUFFIX', value: '.jar'});
+  assert.equal(trigger.taskRunSpecs.find(task => task.pipelineTaskName === 'package').serviceAccountName,
+    'cf-idp-source-build');
+});
+
+test('automatic development selection writes the existing release state from an isolated trusted task', () => {
+  const values = buildValues();
+  values.build.isolated = true;
+  values.build.deploymentUpdate.strategy = 'gitops';
+  values.build.webhook.signatureVerification = {
+    enabled: true, secretName: 'scm-webhook-signature', releaseEvent: 'push',
+  };
+  values.build.gitopsPromotion = {
+    enabled: true, repository: 'https://scm.example/team/system.git',
+    branch: 'main', secretName: 'approved-writer',
+  };
+  const resources = render('charts/component/container', values);
+  const componentTasks = resource(resources, 'Pipeline', 'checkout').spec.tasks;
+  const task = componentTasks.find(item => item.name === 'select-development-image');
+  assert.deepEqual(task.runAfter, ['build-and-push']);
+  assert.equal(task.taskSpec.workspaces, undefined);
+  assert.equal(task.taskSpec.volumes[0].secret.secretName, 'approved-writer');
+  const trigger = resource(resources, 'TriggerTemplate', 'checkout').spec.resourcetemplates[0].spec;
+  const identity = trigger.taskRunSpecs.find(item => item.pipelineTaskName === task.name);
+  assert.equal(identity.podTemplate.automountServiceAccountToken, false);
+  const otherTasks = resource(resources, 'Pipeline', 'checkout').spec.tasks.filter(item => item !== task);
+  assert.doesNotMatch(YAML.stringify(otherTasks), /approved-writer/);
+  const resolver = componentTasks.find(item => item.name === 'resolve-selected-release');
+  assert.equal(resolver.taskSpec.volumes, undefined);
+  assert.deepEqual(resolver.runAfter, ['clone']);
+  assert.equal(trigger.taskRunSpecs.find(item => item.pipelineTaskName === resolver.name).serviceAccountName,
+    'cf-idp-source-build');
+  const tagGuard = componentTasks.find(item => item.name === 'assert-release-version');
+  assert.deepEqual(tagGuard.runAfter, [resolver.name]);
+  assert.match(tagGuard.params.find(item => item.name === 'source-image').value,
+    /@\$\(tasks\.resolve-selected-release\.results\.digest\)$/);
+  const builder = componentTasks.find(item => item.name === 'build-and-push');
+  assert.equal(builder.params.find(item => item.name === 'IMAGE').value,
+    '$(params.image-repository):run-$(context.pipelineRun.uid)');
+});

@@ -113,3 +113,27 @@ chart.
 helm lint charts/component/container
 helm template example-component charts/component/container -f /path/to/component-values.yaml
 ```
+
+## Development GitOps image selection
+
+The isolated development mode can opt into automatic selection using a GitOps
+write Secret supplied by the platform. It records digest and application
+source revision in the same Component release-values path used by CF-IDP
+promotion. This is a build-environment operation. The higher-environment
+promotion launcher and its release-tag checks keep their original semantics.
+
+The source branch must be protected against rewrites. The trusted publisher
+uses a fresh source HEAD observation and requires advancement over any already
+selected application revision. A fast-forward-only push also guards the GitOps
+branch against writes made since it was inspected. Both rules are necessary
+when they are different repositories. A later source commit can arrive after
+the final read. An older build cannot subsequently replace a newer recorded
+selection. A repeat of the same source revision and digest is already complete.
+A different digest for the same selected revision fails closed.
+
+Use a writer limited to the System's desired-state repository and protect its
+branch from force updates. Keep this Secret outside source execution. The
+selection task needs no Kubernetes API or Registry credentials. During manual
+rollback, disable or suspend its automatic writes before changing the digest
+in Git. The file is managed state. Existing values other than the stock
+initial release or a previously managed pair require explicit migration.

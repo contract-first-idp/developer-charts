@@ -1,5 +1,8 @@
 {{- $releasePipelineName := printf "%s-release" (.Values.componentName | trunc 55 | trimSuffix "-") -}}
-{{- if and .Values.build.enabled (eq .Values.environment .Values.build.environment) }}
+{{- if and .Values.build.enabled .Values.build.webhook.enabled (eq .Values.environment .Values.build.environment) }}
+{{- $signature := .Values.build.webhook.signatureVerification -}}
+{{- $repository := regexReplaceAll "^https?://" (.Values.build.repository | trimSuffix ".git") "" -}}
+
 apiVersion: triggers.tekton.dev/v1beta1
 kind: TriggerBinding
 metadata:
@@ -48,6 +51,10 @@ spec:
       spec:
         taskRunTemplate:
           serviceAccountName: pipeline
+{{- if .Values.build.isolated }}
+        taskRunSpecs:
+{{ include "component.isolatedTaskRunSpecs" . | indent 10 }}
+{{- end }}
         pipelineRef: {name: {{ .Values.componentName }}}
         params:
           - {name: git-url, value: {{ .Values.build.repository | quote }}}
@@ -75,10 +82,23 @@ spec:
   triggers:
     - name: main
       interceptors:
+{{- if $signature.enabled }}
+        - ref: {name: github, kind: ClusterInterceptor}
+          params:
+            - name: secretRef
+              value: {secretName: {{ required "signed webhook secretName is required" $signature.secretName | quote }}, secretKey: secret}
+            - {name: eventTypes, value: [push]}
+{{- end }}
         - ref: {name: cel}
           params:
             - name: filter
-              value: "body.ref == 'refs/heads/{{ .Values.build.revision }}'"
+              value: >-
+{{- if $signature.enabled }}
+                body.repository.full_name == '{{ $repository | splitList "/" | rest | join "/" }}' &&
+                body.after.matches('^[0-9a-f]{40}$') &&
+                body.after != '0000000000000000000000000000000000000000' &&
+{{- end }}
+                body.ref == 'refs/heads/{{ .Values.build.revision }}'
             - name: overlays
               value:
                 - {key: revision, expression: "body.after"}
@@ -86,16 +106,34 @@ spec:
       template: {ref: {{ .Values.componentName }}}
     - name: release-tag
       interceptors:
+{{- if $signature.enabled }}
+        - ref: {name: github, kind: ClusterInterceptor}
+          params:
+            - name: secretRef
+              value: {secretName: {{ $signature.secretName | quote }}, secretKey: secret}
+            - {name: eventTypes, value: [{{ $signature.releaseEvent | default "push" | quote }}]}
+{{- end }}
         - ref: {name: cel}
           params:
             - name: filter
               value: >-
+{{- if $signature.enabled }}
+                body.repository.full_name == '{{ $repository | splitList "/" | rest | join "/" }}' &&
+                ((has(body.ref_type) && body.ref_type == 'tag' && has(body.sha) && body.sha.matches('^[0-9a-f]{40}$') &&
+                  body.ref.matches('^v[0-9]+(\\.[0-9]+){0,2}(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$')) ||
+                 (!has(body.ref_type) && has(body.after) && body.after.matches('^[0-9a-f]{40}$') &&
+{{- end }}
                 body.ref.matches('^refs/tags/v[0-9]+(\\.[0-9]+){0,2}(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$') &&
-                body.after != '0000000000000000000000000000000000000000'
+                body.after != '0000000000000000000000000000000000000000'{{ if $signature.enabled }})){{ end }}
             - name: overlays
               value:
+{{- if $signature.enabled }}
+                - {key: tag-revision, expression: "has(body.ref_type) ? body.sha : body.after"}
+                - {key: release-version, expression: "has(body.ref_type) ? body.ref : body.ref.split('/')[2]"}
+{{- else }}
                 - {key: tag-revision, expression: "body.ref"}
                 - {key: release-version, expression: "body.ref.split('/')[2]"}
+{{- end }}
       bindings: [{ref: {{ $releasePipelineName }}}]
       template: {ref: {{ .Values.componentName }}}
 ---
