@@ -21,6 +21,10 @@ test('API chart wires validation and distinct immutable publication paths', () =
   assert.ok(tasks.get('publish-git-version').runAfter.includes('spectral'));
   assert.ok(tasks.get('publish-release-version').runAfter.includes('publish-git-version'));
   assert.ok(tasks.get('microcks-import').runAfter.includes('publish-git-version'));
+  const contractVersion = pipeline.spec.results.find(item => item.name === 'contract-git-version');
+  assert.equal(contractVersion.value, '$(tasks.clone.results.COMMIT)');
+  assert.ok(tasks.get('publish-git-version').params.find(param => param.name === 'GOALS')
+    .value.includes('-Dregistry.version=' + contractVersion.value));
 
   for (const task of [tasks.get('publish-git-version'), tasks.get('publish-release-version')]) {
     const goals = task.params.find(param => param.name === 'GOALS').value;
@@ -48,6 +52,9 @@ test('signed API publication invokes a chart-owned Maven project outside the sou
   assert.equal(task.taskSpec.workspaces[0].readOnly, true);
   const step = task.taskSpec.steps[0];
   assert.equal(step.workingDir, '/tmp');
+  const contractVersion = pipeline.spec.results.find(item => item.name === 'contract-git-version');
+  assert.equal(contractVersion.value, '$(tasks.clone.results.COMMIT)');
+  assert.equal(step.env.find(variable => variable.name === 'REGISTRY_VERSION').value, contractVersion.value);
   assert.match(step.script, /cp \/opt\/cf-idp\/pom.xml/);
   assert.match(step.script, /mvn -B -f pom.xml/);
   const publisher = resource(resources, 'ConfigMap', values.apiName + '-api-publisher');

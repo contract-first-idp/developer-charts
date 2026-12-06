@@ -42,6 +42,8 @@ values never appear in Pipeline YAML.
 | Tag deletion or unsupported tag | None | Ignored |
 
 OpenAPI `info.version` remains contract metadata and does not choose the Registry version.
+On a successful PipelineRun, the `contract-git-version` result gives the immutable Registry
+version that a provider can use as its API contract pin.
 
 ## Reconciliation entry points
 
