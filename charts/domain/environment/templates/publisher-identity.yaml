@@ -43,6 +43,36 @@ spec:
           kind: Password
           name: {{ $client }}
 {{- end }}
+{{- if .Values.spec.platform.build.nativeSignedDelivery }}
+---
+apiVersion: generators.external-secrets.io/v1alpha1
+kind: Password
+metadata:
+  name: {{ $domain }}-scm-webhook
+  namespace: {{ $secretsNamespace }}
+  annotations: {argocd.argoproj.io/sync-wave: "-2"}
+spec:
+  length: 48
+  digits: 8
+  symbols: 0
+  secretKeys: [secret]
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: {{ $domain }}-scm-webhook
+  namespace: {{ $secretsNamespace }}
+  annotations: {argocd.argoproj.io/sync-wave: "-1"}
+spec:
+  refreshPolicy: CreatedOnce
+  target: {name: {{ $domain }}-scm-webhook, creationPolicy: Owner, deletionPolicy: Delete}
+  dataFrom:
+    - sourceRef:
+        generatorRef:
+          apiVersion: generators.external-secrets.io/v1alpha1
+          kind: Password
+          name: {{ $domain }}-scm-webhook
+{{- end }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -60,7 +90,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [secrets]
-    resourceNames: [{{ $domain }}-apicurio, {{ $domain }}-microcks]
+    resourceNames: [{{ $domain }}-apicurio, {{ $domain }}-microcks{{ if .Values.spec.platform.build.nativeSignedDelivery }}, {{ $domain }}-scm-webhook{{ end }}]
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

@@ -1,3 +1,6 @@
+{{- $native := .Values.build.nativeSignedDelivery }}
+{{- $nativeBuild := and $native (eq .Values.environment.name .Values.build.environment) }}
+{{- $restricted := .Values.build.nativeSignedDelivery }}
 {{- $currentIndex := -1 }}
 {{- range $index, $name := .Values.environments.order }}
 {{- if eq $name $.Values.environment.name }}{{ $currentIndex = $index }}{{- end }}
@@ -20,11 +23,13 @@ spec:
         revision: {{ .Values.systemRepository.revision }}
         files:
           - path: components/*/environments/{{ .Values.environment.name }}.yaml
+{{- if and (not $restricted) (not $native) }}
   templatePatch: |
     {{ "{{- with (dig \"implementation\" \"source\" nil .) }}" }}
     spec:
       sources: {{ "{{ list . | toJson }}" }}
     {{ "{{- end }}" }}
+{{- end }}
   template:
     metadata:
       name: '{{ .Values.systemName }}-{{ "{{ index .path.segments 1 }}" }}-{{ .Values.environment.name }}'
@@ -40,6 +45,9 @@ spec:
           targetRevision: {{ .Values.delivery.charts.revision }}
           path: charts/component/container
           helm:
+{{- if $restricted }}
+            releaseName: '{{ "{{ index .path.segments 1 }}" }}'
+{{- end }}
             ignoreMissingValueFiles: true
             valueFiles:
               - '$values/components/{{ "{{ index .path.segments 1 }}" }}/values.yaml'
@@ -53,15 +61,49 @@ spec:
               image:
                 repository: '{{ .Values.registry.host }}/{{ .Values.registry.clusterId }}_{{ .Values.systemName }}{{ .Values.environment.namespaceSuffix }}/{{ "{{ index .path.segments 1 }}" }}'
               runtime:
+{{- if or $restricted $native }}
+                automountServiceAccountToken: false
+                env: []
+                envFromSecretNames: []
+{{- end }}
                 imagePullSecretNames:
                   - {{ .Values.registry.credentials.runtimePullSecretName }}
               build:
+                isolated: {{ or $nativeBuild .Values.build.isolatedSources }}
+{{- if $restricted }}
+                gitopsPromotion:
+                  enabled: {{ and $nativeBuild (not (empty .Values.build.developmentGitOpsSecretName)) }}
+{{- if and $nativeBuild .Values.build.developmentGitOpsSecretName }}
+                  repository: {{ .Values.systemRepository.url | quote }}
+                  branch: {{ .Values.systemRepository.revision | quote }}
+                  secretName: {{ .Values.build.developmentGitOpsSecretName | quote }}
+{{- end }}
+{{- end }}
+{{- if $nativeBuild }}
+                repository: 'https://{{ .Values.scm.host }}/{{ .Values.scm.organization }}/{{ .Values.systemName }}-{{ "{{ index .path.segments 1 }}" }}-service.git'
+                revision: {{ .Values.build.sourceRevision | quote }}
+                webhook:
+                  enabled: true
+                  signatureVerification:
+                    enabled: true
+                    secretName: scm-webhook-signature
+                    releaseEvent: {{ .Values.scm.releaseEvent | default "push" | quote }}
+{{- else if $restricted }}
+                webhook:
+                  enabled: false
+{{- end }}
                 environment: {{ .Values.build.environment }}
                 imageRepository: '{{ .Values.registry.host }}/{{ .Values.registry.clusterId }}_{{ .Values.systemName }}{{ .Values.build.namespaceSuffix }}/{{ "{{ index .path.segments 1 }}" }}'
                 serviceAccountName: {{ .Values.systemName }}-build
                 registryPushSecretName: {{ .Values.registry.credentials.destinationPushSecretName }}
                 deploymentUpdate:
+{{- if $nativeBuild }}
+                  strategy: gitops
+{{- else if $restricted }}
+                  strategy: gitops
+{{- else }}
                   strategy: {{ .Values.build.deploymentUpdate.strategy }}
+{{- end }}
               promotion:
                 pipelineName: promote-image
                 serviceAccountName: image-promoter
@@ -72,14 +114,18 @@ spec:
       destination:
         server: {{ .Values.delivery.destinationServer }}
         namespace: {{ .Values.systemName }}{{ .Values.environment.namespaceSuffix }}
+{{- if not $restricted }}
       ignoreDifferences:
         - group: apps
           kind: Deployment
           name: '{{ "{{ index .path.segments 1 }}" }}'
           jsonPointers:
             - /spec/template/metadata/annotations
+{{- end }}
       syncPolicy:
         automated: {prune: true, selfHeal: true}
         syncOptions:
           - CreateNamespace=false
+{{- if not $restricted }}
           - RespectIgnoreDifferences=true
+{{- end }}

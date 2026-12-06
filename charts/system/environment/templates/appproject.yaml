@@ -1,3 +1,4 @@
+{{- $restricted := .Values.build.nativeSignedDelivery }}
 {{- if eq .Values.environment.name .Values.build.environment }}
 apiVersion: argoproj.io/v1alpha1
 kind: AppProject
@@ -22,9 +23,23 @@ spec:
 {{- end }}
   destinations:
     - server: {{ .Values.delivery.destinationServer | quote }}
+{{- if $restricted }}
+      namespace: {{ printf "%s%s" .Values.systemName .Values.environment.namespaceSuffix | quote }}
+{{- range $environment := (.Values.build.nativeDeliveryPromotionEnvironments | default list) }}
+{{- if eq $environment $.Values.build.environment }}
+{{- fail "native promotion environment cannot be the build environment" }}
+{{- end }}
+    - server: {{ $.Values.delivery.destinationServer | quote }}
+      namespace: {{ printf "%s%s" $.Values.systemName (index $.Values.environments.definitions $environment).namespaceSuffix | quote }}
+{{- end }}
+{{- else }}
       namespace: {{ printf "%s*" .Values.systemName | quote }}
+{{- end }}
   clusterResourceWhitelist: []
   namespaceResourceWhitelist:
+{{- if $restricted }}
+    - {group: networking.k8s.io, kind: NetworkPolicy}
+{{- end }}
     - {group: "", kind: ConfigMap}
     - {group: "", kind: Service}
     - {group: apps, kind: Deployment}

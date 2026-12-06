@@ -7,6 +7,7 @@ replicas: 1
 image:
   repository: quay.example.invalid/example_example-dev/service
   tag: ""
+  sourceRevision: ""
   pullPolicy: Always
 runtime:
   port: 8080
@@ -30,6 +31,7 @@ promotion:
   serviceAccountName: image-promoter
   sourceEnvironment: ""
 build:
+  isolated: false
   enabled: false
   profile: quarkus-jvm
   serviceAccountName: pipeline
@@ -41,6 +43,7 @@ build:
   deploymentUpdate:
     strategy: restart
   webhook:
+    enabled: true
     signatureVerification:
       enabled: false
       secretName: ""

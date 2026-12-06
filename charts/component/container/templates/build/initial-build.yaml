@@ -2,7 +2,7 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ .Values.componentName }}-initial-build
+  name: {{ .Values.componentName }}-initial-build{{ if .Values.build.isolated }}-{{ .Values.build.revision | sha256sum | trunc 12 }}{{ end }}
   annotations:
     argocd.argoproj.io/hook: Sync
     argocd.argoproj.io/sync-wave: "2"
@@ -15,6 +15,16 @@ spec:
       restartPolicy: Never
       containers:
         - name: start-and-wait
+{{- if .Values.build.isolated }}
+          image: quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:d5f6280bed89c9af8de9a8eba02df9a6be3f7825c8858b1895dfb923f2cfc2bf
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              run=$(oc create -f /workspace/pipelinerun.yaml -o name)
+              oc wait "$run" --for=jsonpath='{.status.completionTime}' --timeout=25m
+              status=$(oc get "$run" -o jsonpath='{.status.conditions[?(@.type=="Succeeded")].status}')
+              test "$status" = True
+{{- else }}
           image: registry.redhat.io/openshift-pipelines/pipelines-cli-tkn-rhel8:v1.15.4
           command: [/bin/sh, -c]
           args:
@@ -27,22 +37,44 @@ spec:
               --workspace name=maven-settings,emptyDir=
               --use-param-defaults --showlog
               --exit-with-pipelinerun-error
+{{- end }}
           volumeMounts:
             - {name: workspace, mountPath: /workspace}
       volumes:
         - name: workspace
-          configMap: {name: {{ .Values.componentName }}-initial-build}
+          configMap: {name: {{ .Values.componentName }}-initial-build{{ if .Values.build.isolated }}-{{ .Values.build.revision | sha256sum | trunc 12 }}{{ end }}}
 ---
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ .Values.componentName }}-initial-build
+  name: {{ .Values.componentName }}-initial-build{{ if .Values.build.isolated }}-{{ .Values.build.revision | sha256sum | trunc 12 }}{{ end }}
   annotations: {argocd.argoproj.io/sync-wave: "1"}
 data:
+{{- if .Values.build.isolated }}
+  pipelinerun.yaml: |
+    apiVersion: tekton.dev/v1
+    kind: PipelineRun
+    metadata:
+      generateName: {{ .Values.componentName }}-initial-
+    spec:
+      pipelineRef: {name: {{ .Values.componentName }}}
+      taskRunTemplate:
+        serviceAccountName: pipeline
+      taskRunSpecs:
+{{ include "component.isolatedTaskRunSpecs" . | indent 8 }}
+      workspaces:
+        - name: source
+          volumeClaimTemplate:
+            spec:
+              accessModes: [ReadWriteOnce]
+              resources: {requests: {storage: 2Gi}}
+        - {name: maven-settings, emptyDir: {}}
+{{- else }}
   source-pvc.yaml: |
     spec:
       accessModes: [ReadWriteOnce]
       resources:
         requests:
           storage: 2Gi
+{{- end }}
 {{- end }}

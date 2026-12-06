@@ -1,4 +1,11 @@
-{{- if .Values.image.tag }}
+{{- $pin := .Values.image.digest | default "" }}
+{{- $sourceRevision := .Values.image.sourceRevision | default "" }}
+{{- $hasSourceRevision := and $pin (kindIs "string" $sourceRevision) (regexMatch "^[0-9a-f]{40}$" $sourceRevision) }}
+{{- $isolatedBuild := and .Values.build.isolated (eq .Values.environment .Values.build.environment) }}
+{{- if and $pin (not (regexMatch "^sha256:[0-9a-f]{64}$" $pin)) }}
+{{- fail "image.digest must be a SHA-256 digest" }}
+{{- end }}
+{{- if or $pin (and .Values.image.tag (not $isolatedBuild)) }}
 {{- $recipe := include "component.buildRecipe" . | fromYaml }}
 {{- $runtimePort := .Values.runtime.port | default $recipe.runtimePort }}
 {{- $healthPort := .Values.runtime.health.port | default $recipe.healthPort }}
@@ -8,7 +15,11 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .Values.componentName }}
-  annotations: {argocd.argoproj.io/sync-wave: "3"}
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+{{- if $hasSourceRevision }}
+    contract-first-idp.github.io/source-revision: {{ $sourceRevision | quote }}
+{{- end }}
   labels:
     app.kubernetes.io/name: {{ .Values.componentName }}
     backstage.io/kubernetes-id: {{ .Values.componentName }}
@@ -36,7 +47,7 @@ spec:
 {{- end }}
       containers:
         - name: {{ .Values.componentName }}
-          image: {{ .Values.image.repository }}:{{ .Values.image.tag }}
+          image: {{ .Values.image.repository }}{{ if $pin }}@{{ $pin }}{{ else }}:{{ .Values.image.tag }}{{ end }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
             - {name: http, containerPort: {{ $runtimePort }}}

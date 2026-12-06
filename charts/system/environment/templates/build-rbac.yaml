@@ -1,4 +1,14 @@
 {{- if eq .Values.environment.name .Values.build.environment }}
+{{- if or .Values.build.isolatedSources .Values.build.nativeSignedDelivery }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cf-idp-source-build
+  namespace: {{ .Values.systemName }}{{ .Values.environment.namespaceSuffix }}
+  annotations: {argocd.argoproj.io/sync-wave: "0"}
+automountServiceAccountToken: false
+---
+{{- end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:

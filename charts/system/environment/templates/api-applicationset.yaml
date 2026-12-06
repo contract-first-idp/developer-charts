@@ -1,3 +1,5 @@
+{{- $native := (.Values.build.nativeSignedDelivery) }}
+{{- $restricted := .Values.build.nativeSignedDelivery }}
 {{- if eq .Values.environment.name .Values.build.environment }}
 apiVersion: argoproj.io/v1alpha1
 kind: ApplicationSet
@@ -14,11 +16,13 @@ spec:
         revision: {{ .Values.systemRepository.revision }}
         files:
           - path: apis/*/values.yaml
+{{- if and (not $restricted) (not $native) }}
   templatePatch: |
     {{ "{{- with (dig \"implementation\" \"source\" nil .) }}" }}
     spec:
       sources: {{ "{{ list . | toJson }}" }}
     {{ "{{- end }}" }}
+{{- end }}
   template:
     metadata:
       name: '{{ .Values.systemName }}-{{ "{{ index .path.segments 1 }}" }}-api-build'
@@ -34,6 +38,9 @@ spec:
           targetRevision: {{ .Values.delivery.charts.revision }}
           path: charts/api/openapi
           helm:
+{{- if $restricted }}
+            releaseName: '{{ "{{ index .path.segments 1 }}" }}'
+{{- end }}
             valueFiles: ['$values/apis/{{ "{{ index .path.segments 1 }}" }}/values.yaml']
             valuesObject:
               systemName: {{ .Values.systemName }}
@@ -41,10 +48,28 @@ spec:
               apiName: '{{ "{{ index .path.segments 1 }}" }}'
               revision: {{ .Values.build.sourceRevision }}
               serviceAccountName: {{ .Values.systemName }}-build
+{{- if $native }}
+              repository: 'https://{{ .Values.scm.host }}/{{ .Values.scm.organization }}/{{ .Values.systemName }}-{{ "{{ index .path.segments 1 }}" }}-api.git'
+              isolated: true
+              webhook:
+                enabled: true
+                signatureVerification:
+                  enabled: true
+                  secretName: scm-webhook-signature
+                  releaseEvent: {{ .Values.scm.releaseEvent | default "push" | quote }}
+{{- else if $restricted }}
+              webhook:
+                enabled: false
+{{- end }}
               schemaRegistry:
 {{ toYaml .Values.schemaRegistry | indent 16 }}
               microcks:
-{{ toYaml .Values.microcks | indent 16 }}
+{{ toYaml (omit .Values.microcks "enabled") | indent 16 }}
+{{- if $restricted }}
+                enabled: {{ and $native (get .Values.microcks "enabled" | default false) }}
+{{- else if hasKey .Values.microcks "enabled" }}
+                enabled: {{ .Values.microcks.enabled }}
+{{- end }}
               spectralRules:
 {{ toYaml .Values.spectralRules | indent 16 }}
         - repoURL: {{ .Values.systemRepository.url }}
