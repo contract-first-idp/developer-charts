@@ -31,6 +31,14 @@ The release path accepts `v<major>[.<minor>[.<patch>]][-<prerelease>]`. It never
 rebuilds an image, updates `latest`, or restarts the runtime. The shared tag guard permits an absent
 tag or a tag already resolving to the same digest and rejects reassignment to a different digest.
 
+GitHub uses tag push payloads. Values generated for Gitea set `build.webhook.releaseEvent: create`
+for a webhook subscribed to push and create. The release trigger then handles only tag creation
+payloads, while main-branch builds still use push payloads. Existing values keep the push default.
+
+To verify a default development rollout, read the `COMMIT` result from the clone TaskRun and
+`IMAGE_DIGEST` from the build-and-push TaskRun of the same successful PipelineRun. Compare that
+digest with the ready Pod's image ID before testing the admitted Route.
+
 The Pipeline resolves Operator-managed `git-clone` and `buildah` Tasks from
 `openshift-pipelines`; generic platform Tasks such as `maven`, `nodejs`, and the tag guard live in
 `tekton-tasks`. Charts own orchestration and approved recipes but render no `Task` or inline

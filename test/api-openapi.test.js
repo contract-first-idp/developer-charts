@@ -9,6 +9,9 @@ test('API chart wires validation and distinct immutable publication paths', () =
   const resources = render('charts/api/openapi', values);
 
   const pipeline = resource(resources, 'Pipeline', 'orders-api');
+  assert.deepEqual(pipeline.spec.results.map(({name, value}) => ({name, value})), [{
+    name: 'contract-git-version', value: '$(tasks.clone.results.COMMIT)',
+  }]);
   const listener = resource(resources, 'EventListener', 'orders-api');
   assert.deepEqual(new Set(listener.spec.triggers.map(trigger => trigger.name)),
     new Set(['main', 'release-tag']));
@@ -36,4 +39,24 @@ test('API chart wires validation and distinct immutable publication paths', () =
   assert.equal(taskRunSpecs.find(item => item.pipelineTaskName === 'microcks-import')
     .podTemplate.env.some(item => item.valueFrom?.secretKeyRef?.name === 'microcks-client'), true);
   assert.doesNotMatch(YAML.stringify(resources), /dockerconfigjson/i);
+});
+
+test('Gitea API tag creation feeds the same release PipelineRun as a tag push', () => {
+  const values = chartValues('charts/api/openapi');
+  values.webhook.releaseEvent = 'create';
+  const resources = render('charts/api/openapi', values);
+  const listener = resource(resources, 'EventListener');
+  const release = listener.spec.triggers.find(trigger => trigger.name === 'release-tag');
+  assert.deepEqual(release.interceptors.map(interceptor => interceptor.ref.name), ['cel']);
+  const [filter, overlays] = release.interceptors[0].params;
+  assert.match(filter.value, /body.ref_type == 'tag'/);
+  assert.doesNotMatch(filter.value, /body.after/);
+  assert.deepEqual(overlays.value, [
+    {key: 'tag-revision', expression: "'refs/tags/' + body.ref"},
+    {key: 'release-version', expression: 'body.ref'},
+  ]);
+  const binding = resource(resources, 'TriggerBinding', release.bindings[0].ref);
+  assert.deepEqual(binding.spec.params.map(param => param.value), [
+    '$(extensions.tag-revision)', '$(extensions.release-version)',
+  ]);
 });

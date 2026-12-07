@@ -42,13 +42,16 @@ values never appear in Pipeline YAML.
 | Tag deletion or unsupported tag | None | Ignored |
 
 OpenAPI `info.version` remains contract metadata and does not choose the Registry version.
+On a successful PipelineRun, `status.results` contains `contract-git-version` with the exact
+commit SHA published in Apicurio. Tagged runs also publish their human release version.
 
 ## Reconciliation entry points
 
 - A retained Argo CD Sync hook Job publishes the initial repository revision.
 - A failed hook Job is removed so a later sync can retry.
 - An EventListener handles later main pushes.
-- A separate trigger handles supported release tags.
+- A separate trigger handles supported release tags. GitHub uses tag push payloads. Values
+  generated for Gitea select its tag creation payload even when Gitea also reports a tag push.
 
 The tenant source repository is cloned anonymously. Webhook signature verification is reserved in
 the values contract but is not implemented; public EventListener Routes are lab/development-only.
@@ -64,6 +67,7 @@ the values contract but is not implemented; public EventListener Routes are lab/
 | `schemaRegistry.authServerUrl` | Keycloak token endpoint base used by the Maven plugin |
 | `microcks.url` | Shared trusted Microcks repository endpoint |
 | `spectralRules.{repositoryUrl,revision,path}` | Pinned platform quality rules |
+| `webhook.releaseEvent` | `push` by default. Use `create` with a Gitea webhook subscribed to push and create. |
 | `webhook.signatureVerification` | Reserved future contract; currently inactive |
 
 The System chart projects `apicurio-client` and `microcks-client` only into the Domain's build

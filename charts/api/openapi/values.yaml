@@ -14,6 +14,7 @@ spectralRules:
   revision: v1.0.0
   path: ruleset.yaml
 webhook:
+  releaseEvent: push
   signatureVerification:
     enabled: false
     secretName: ""
