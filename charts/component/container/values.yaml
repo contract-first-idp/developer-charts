@@ -41,6 +41,7 @@ build:
   deploymentUpdate:
     strategy: restart
   webhook:
+    releaseEvent: push
     signatureVerification:
       enabled: false
       secretName: ""

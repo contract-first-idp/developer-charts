@@ -1,3 +1,4 @@
+{{- $tagCreate := eq (.Values.webhook.releaseEvent | default "push") "create" }}
 apiVersion: triggers.tekton.dev/v1beta1
 kind: TriggerBinding
 metadata:
@@ -89,12 +90,22 @@ spec:
           params:
             - name: filter
               value: >-
+{{- if $tagCreate }}
+                has(body.ref_type) && body.ref_type == 'tag' && has(body.sha) &&
+                body.ref.matches('^v[0-9]+(\\.[0-9]+){0,2}(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$')
+{{- else }}
                 body.ref.matches('^refs/tags/v[0-9]+(\\.[0-9]+){0,2}(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$') &&
                 body.after != '0000000000000000000000000000000000000000'
+{{- end }}
             - name: overlays
               value:
+{{- if $tagCreate }}
+                - {key: tag-revision, expression: "'refs/tags/' + body.ref"}
+                - {key: release-version, expression: "body.ref"}
+{{- else }}
                 - {key: tag-revision, expression: "body.ref"}
                 - {key: release-version, expression: "body.ref.split('/')[2]"}
+{{- end }}
       bindings: [{ref: {{ .Values.apiName }}-api-release}]
       template: {ref: {{ .Values.apiName }}-api}
 ---
